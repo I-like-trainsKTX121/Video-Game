@@ -1,0 +1,547 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>1v1 Bot Shooter</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+    background: #0d0d1a;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    font-family: 'Courier New', monospace;
+    color: #e0e0e0;
+    user-select: none;
+}
+h1 { color: #00ff88; margin-bottom: 12px; font-size: 1.8rem; letter-spacing: 3px; text-shadow: 0 0 20px #00ff8888; }
+#controls-row {
+    display: flex;
+    gap: 12px;
+    margin-bottom: 10px;
+    align-items: center;
+    font-size: 0.9rem;
+}
+select {
+    background: #1a1a2e;
+    color: #00ff88;
+    border: 1px solid #00ff88;
+    padding: 6px 12px;
+    border-radius: 4px;
+    font-family: inherit;
+    font-size: 0.9rem;
+    cursor: pointer;
+    outline: none;
+}
+button {
+    background: #00ff88;
+    color: #0d0d1a;
+    border: none;
+    padding: 8px 22px;
+    border-radius: 4px;
+    font-family: inherit;
+    font-weight: bold;
+    font-size: 0.9rem;
+    cursor: pointer;
+    transition: background 0.15s;
+}
+button:hover { background: #00cc6a; }
+canvas { border: 2px solid #00ff8866; border-radius: 4px; cursor: crosshair; display: block; }
+#hint { margin-top: 8px; font-size: 0.72rem; color: #555; letter-spacing: 1px; }
+</style>
+</head>
+<body>
+<h1>1v1 BOT SHOOTER</h1>
+<div id="controls-row">
+    <span>Difficulty:</span>
+    <select id="diff-select">
+        <option value="easy">Easy</option>
+        <option value="medium" selected>Medium</option>
+        <option value="hard">Hard</option>
+    </select>
+    <button id="start-btn">Start Game</button>
+</div>
+<canvas id="canvas" width="800" height="580"></canvas>
+<div id="hint">WASD &nbsp;to move &nbsp;|&nbsp; Mouse to aim &nbsp;|&nbsp; Left click to shoot</div>
+
+<script>
+const canvas = document.getElementById('canvas');
+const ctx    = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+const WALL   = 22;
+const P_R    = 15;   // player radius
+const B_R    = 15;   // bot radius
+const BL_R   = 4;    // bullet radius
+const P_SPD  = 185;
+const BL_SPD = 510;
+const P_FIRE_CD  = 280;  // ms player fire cooldown
+const P_DAMAGE   = 25;
+const BOT_DAMAGE = 20;
+
+const DIFF = {
+    easy:   { speed: 65,  fireRate: 2200, spread: 0.30, reaction: 950,  color: '#55ff55', label: 'EASY'   },
+    medium: { speed: 115, fireRate: 1050, spread: 0.13, reaction: 370,  color: '#ffdd00', label: 'MEDIUM' },
+    hard:   { speed: 162, fireRate: 520,  spread: 0.03, reaction: 80,   color: '#ff4444', label: 'HARD'   },
+};
+
+// cover blocks
+const BLOCKS = [
+    { x: 155, y: 150, w: 85, h: 85 },
+    { x: 560, y: 150, w: 85, h: 85 },
+    { x: 335, y: 255, w: 130, h: 44 },
+    { x: 155, y: 360, w: 85, h: 85 },
+    { x: 560, y: 360, w: 85, h: 85 },
+];
+
+// ── state ──────────────────────────────────────────────────
+let gameState = 'menu';
+let difficulty = 'medium';
+let player, bot, bullets, keys;
+let mouseX = W/2, mouseY = H/2;
+let lastTime = 0;
+let flashEffects = [];  // { x, y, r, color, age, maxAge }
+let winner = '';
+
+function initGame() {
+    player = {
+        x: 110, y: H/2, hp: 100, maxHp: 100,
+        angle: 0, shootCd: 0,
+        color: '#4488ff', label: 'YOU',
+    };
+    bot = {
+        x: W - 110, y: H/2, hp: 100, maxHp: 100,
+        angle: Math.PI, shootCd: 0,
+        color: '#ff4444', label: 'BOT',
+        state: 'chase', stateTimer: 0,
+        strafeDir: 1,
+        roamTX: W - 110, roamTY: H/2,
+        shootTimer: 0, thinkTimer: 0, targetAngle: Math.PI,
+    };
+    bullets = [];
+    flashEffects = [];
+    keys = {};
+    winner = '';
+}
+
+// ── input ──────────────────────────────────────────────────
+document.addEventListener('keydown', e => { if (keys) keys[e.key.toLowerCase()] = true;  e.key === ' ' && e.preventDefault(); });
+document.addEventListener('keyup',   e => { if (keys) keys[e.key.toLowerCase()] = false; });
+canvas.addEventListener('mousemove', e => {
+    const r = canvas.getBoundingClientRect();
+    mouseX = e.clientX - r.left; mouseY = e.clientY - r.top;
+});
+canvas.addEventListener('mousedown', e => {
+    if (gameState === 'playing' && e.button === 0) playerShoot();
+});
+document.getElementById('start-btn').addEventListener('click', () => {
+    difficulty = document.getElementById('diff-select').value;
+    initGame();
+    gameState = 'playing';
+    lastTime = performance.now();
+    requestAnimationFrame(loop);
+});
+
+// ── geometry helpers ────────────────────────────────────────
+function circRect(cx, cy, cr, rx, ry, rw, rh) {
+    const nx = Math.max(rx, Math.min(cx, rx+rw));
+    const ny = Math.max(ry, Math.min(cy, ry+rh));
+    const dx = cx-nx, dy = cy-ny;
+    return dx*dx + dy*dy < cr*cr;
+}
+function pushOutRect(ent, r) {
+    for (const o of BLOCKS) {
+        if (!circRect(ent.x, ent.y, r, o.x, o.y, o.w, o.h)) continue;
+        const oL = (ent.x+r)-o.x, oR = (o.x+o.w)-(ent.x-r);
+        const oT = (ent.y+r)-o.y, oB = (o.y+o.h)-(ent.y-r);
+        const m  = Math.min(oL, oR, oT, oB);
+        if      (m===oL) ent.x -= oL;
+        else if (m===oR) ent.x += oR;
+        else if (m===oT) ent.y -= oT;
+        else             ent.y += oB;
+    }
+    ent.x = Math.max(WALL+r, Math.min(W-WALL-r, ent.x));
+    ent.y = Math.max(WALL+r, Math.min(H-WALL-r, ent.y));
+}
+function bulletDead(b) {
+    if (b.x < WALL || b.x > W-WALL || b.y < WALL || b.y > H-WALL) return true;
+    for (const o of BLOCKS) if (circRect(b.x, b.y, BL_R, o.x, o.y, o.w, o.h)) return true;
+    return false;
+}
+
+// ── shooting ────────────────────────────────────────────────
+function spawnBullet(x, y, angle, fromPlayer) {
+    bullets.push({ x, y, vx: Math.cos(angle)*BL_SPD, vy: Math.sin(angle)*BL_SPD, fromPlayer });
+}
+function playerShoot() {
+    if (player.shootCd > 0) return;
+    const a = Math.atan2(mouseY - player.y, mouseX - player.x);
+    spawnBullet(player.x + Math.cos(a)*P_R, player.y + Math.sin(a)*P_R, a, true);
+    player.shootCd = P_FIRE_CD;
+    addFlash(player.x + Math.cos(a)*(P_R+6), player.y + Math.sin(a)*(P_R+6), 10, '#aaccff');
+}
+function botShoot() {
+    const cfg = DIFF[difficulty];
+    const a = Math.atan2(player.y - bot.y, player.x - bot.x) + (Math.random()-0.5)*2*cfg.spread;
+    spawnBullet(bot.x + Math.cos(a)*B_R, bot.y + Math.sin(a)*B_R, a, false);
+    bot.shootCd = cfg.fireRate * 0.45;
+    addFlash(bot.x + Math.cos(a)*(B_R+6), bot.y + Math.sin(a)*(B_R+6), 10, '#ffaaaa');
+}
+function addFlash(x, y, r, color) {
+    flashEffects.push({ x, y, r, color, age: 0, maxAge: 0.12 });
+}
+
+// ── bot AI ──────────────────────────────────────────────────
+function updateBot(dt) {
+    const cfg = DIFF[difficulty];
+    const dx = player.x - bot.x, dy = player.y - bot.y;
+    const dist = Math.sqrt(dx*dx + dy*dy) || 1;
+
+    // delayed reaction angle
+    bot.thinkTimer -= dt*1000;
+    if (bot.thinkTimer <= 0) {
+        bot.targetAngle = Math.atan2(dy, dx);
+        bot.thinkTimer  = cfg.reaction;
+    }
+    bot.angle = bot.targetAngle;
+
+    // fire
+    bot.shootTimer -= dt*1000;
+    if (bot.shootCd  > 0) bot.shootCd  -= dt*1000;
+    if (bot.shootTimer <= 0 && bot.shootCd <= 0) {
+        botShoot();
+        bot.shootTimer = cfg.fireRate + (Math.random()-0.5)*cfg.fireRate*0.35;
+    }
+
+    // state machine
+    bot.stateTimer -= dt*1000;
+    if (bot.stateTimer <= 0) {
+        if      (dist < 140)  bot.state = bot.hp < 25 ? 'retreat' : 'strafe';
+        else if (dist < 360)  bot.state = Math.random() < 0.55 ? 'strafe' : 'chase';
+        else                  bot.state = 'chase';
+        bot.stateTimer = 550 + Math.random()*900;
+        bot.strafeDir  = Math.random() < 0.5 ? 1 : -1;
+    }
+
+    let mx = 0, my = 0;
+    const pa = Math.atan2(dy, dx);
+    switch (bot.state) {
+        case 'chase':
+            mx = dx/dist; my = dy/dist;
+            break;
+        case 'strafe':
+            mx = -Math.sin(pa)*bot.strafeDir;
+            my =  Math.cos(pa)*bot.strafeDir;
+            if (dist > 300) { mx += dx/dist*0.35; my += dy/dist*0.35; }
+            if (dist < 130) { mx -= dx/dist*0.35; my -= dy/dist*0.35; }
+            break;
+        case 'retreat':
+            mx = -dx/dist; my = -dy/dist;
+            break;
+        default: {  // roam
+            const rdx = bot.roamTX - bot.x, rdy = bot.roamTY - bot.y;
+            const rd  = Math.sqrt(rdx*rdx + rdy*rdy);
+            if (rd < 20) {
+                bot.roamTX = WALL+50 + Math.random()*(W-2*(WALL+50));
+                bot.roamTY = WALL+50 + Math.random()*(H-2*(WALL+50));
+            } else { mx = rdx/rd; my = rdy/rd; }
+        }
+    }
+
+    // hard bot nudges around obstacles
+    if (difficulty === 'hard') {
+        const tx = bot.x + mx*32, ty = bot.y + my*32;
+        for (const o of BLOCKS) {
+            if (circRect(tx, ty, B_R+8, o.x, o.y, o.w, o.h)) {
+                const a2 = Math.atan2(my, mx) + Math.PI/4 * bot.strafeDir;
+                mx = Math.cos(a2); my = Math.sin(a2); break;
+            }
+        }
+    }
+
+    bot.x += mx * cfg.speed * dt;
+    bot.y += my * cfg.speed * dt;
+    pushOutRect(bot, B_R);
+}
+
+// ── update ──────────────────────────────────────────────────
+function update(dt) {
+    // player move
+    let px = 0, py = 0;
+    if (keys['w'] || keys['arrowup'])    py -= 1;
+    if (keys['s'] || keys['arrowdown'])  py += 1;
+    if (keys['a'] || keys['arrowleft'])  px -= 1;
+    if (keys['d'] || keys['arrowright']) px += 1;
+    const pl = Math.sqrt(px*px+py*py);
+    if (pl > 0) { px /= pl; py /= pl; }
+    player.x += px * P_SPD * dt;
+    player.y += py * P_SPD * dt;
+    pushOutRect(player, P_R);
+    player.angle = Math.atan2(mouseY - player.y, mouseX - player.x);
+    if (player.shootCd > 0) player.shootCd -= dt*1000;
+
+    updateBot(dt);
+
+    // bullets
+    for (let i = bullets.length-1; i >= 0; i--) {
+        const b = bullets[i];
+        b.x += b.vx * dt;
+        b.y += b.vy * dt;
+        if (bulletDead(b)) { bullets.splice(i,1); continue; }
+
+        if (b.fromPlayer) {
+            const dx = b.x-bot.x, dy = b.y-bot.y;
+            if (dx*dx+dy*dy < (B_R+BL_R)**2) {
+                bot.hp -= P_DAMAGE;
+                addFlash(b.x, b.y, 14, '#ff8844');
+                bullets.splice(i,1);
+                if (bot.hp <= 0)    { winner='YOU WIN!';  gameState='gameover'; }
+                continue;
+            }
+        } else {
+            const dx = b.x-player.x, dy = b.y-player.y;
+            if (dx*dx+dy*dy < (P_R+BL_R)**2) {
+                player.hp -= BOT_DAMAGE;
+                addFlash(b.x, b.y, 14, '#4488ff');
+                bullets.splice(i,1);
+                if (player.hp <= 0) { winner='BOT WINS!'; gameState='gameover'; }
+                continue;
+            }
+        }
+    }
+
+    // flash effects
+    for (let i = flashEffects.length-1; i >= 0; i--) {
+        flashEffects[i].age += dt;
+        if (flashEffects[i].age >= flashEffects[i].maxAge) flashEffects.splice(i,1);
+    }
+}
+
+// ── draw ────────────────────────────────────────────────────
+function drawArena() {
+    // floor
+    ctx.fillStyle = '#111122';
+    ctx.fillRect(WALL, WALL, W-2*WALL, H-2*WALL);
+
+    // grid lines
+    ctx.strokeStyle = '#191930';
+    ctx.lineWidth = 1;
+    for (let x = WALL; x <= W-WALL; x += 40) {
+        ctx.beginPath(); ctx.moveTo(x, WALL); ctx.lineTo(x, H-WALL); ctx.stroke();
+    }
+    for (let y = WALL; y <= H-WALL; y += 40) {
+        ctx.beginPath(); ctx.moveTo(WALL, y); ctx.lineTo(W-WALL, y); ctx.stroke();
+    }
+
+    // border
+    ctx.strokeStyle = '#2a2a66';
+    ctx.lineWidth = WALL*2;
+    ctx.strokeRect(0, 0, W, H);
+    ctx.strokeStyle = '#4444aa';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(WALL, WALL, W-2*WALL, H-2*WALL);
+
+    // cover blocks
+    for (const o of BLOCKS) {
+        ctx.fillStyle = '#1e1e3a';
+        ctx.fillRect(o.x, o.y, o.w, o.h);
+        // beveled highlight
+        ctx.strokeStyle = '#5555bb';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(o.x, o.y, o.w, o.h);
+        ctx.strokeStyle = '#7777dd88';
+        ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(o.x, o.y+o.h-1); ctx.lineTo(o.x, o.y); ctx.lineTo(o.x+o.w-1, o.y); ctx.stroke();
+        ctx.strokeStyle = '#11114488';
+        ctx.beginPath(); ctx.moveTo(o.x+1, o.y+o.h); ctx.lineTo(o.x+o.w, o.y+o.h); ctx.lineTo(o.x+o.w, o.y+1); ctx.stroke();
+    }
+}
+
+function drawCharacter(e, r) {
+    ctx.save();
+    // glow
+    ctx.shadowColor  = e.color;
+    ctx.shadowBlur   = 18;
+    // body
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, r, 0, Math.PI*2);
+    ctx.fillStyle = e.color + 'cc';
+    ctx.fill();
+    ctx.strokeStyle = e.color;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    // inner circle
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, r*0.45, 0, Math.PI*2);
+    ctx.fillStyle = '#ffffff22';
+    ctx.fill();
+    // gun barrel
+    const gx1 = e.x + Math.cos(e.angle)*r*0.3;
+    const gy1 = e.y + Math.sin(e.angle)*r*0.3;
+    const gx2 = e.x + Math.cos(e.angle)*r*2.1;
+    const gy2 = e.y + Math.sin(e.angle)*r*2.1;
+    ctx.beginPath(); ctx.moveTo(gx1, gy1); ctx.lineTo(gx2, gy2);
+    ctx.strokeStyle = e.color;
+    ctx.lineWidth = 6;
+    ctx.stroke();
+    ctx.strokeStyle = '#ffffffaa';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    // muzzle dot
+    ctx.beginPath();
+    ctx.arc(gx2, gy2, 3, 0, Math.PI*2);
+    ctx.fillStyle = '#ffffff88';
+    ctx.fill();
+    ctx.restore();
+    // label
+    ctx.font = 'bold 10px Courier New';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = e.color;
+    ctx.fillText(e.label, e.x, e.y - r - 5);
+}
+
+function drawBullets() {
+    for (const b of bullets) {
+        ctx.save();
+        ctx.shadowColor = b.fromPlayer ? '#88aaff' : '#ff8888';
+        ctx.shadowBlur  = 12;
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, BL_R, 0, Math.PI*2);
+        ctx.fillStyle = b.fromPlayer ? '#ccddff' : '#ffcccc';
+        ctx.fill();
+        ctx.restore();
+    }
+}
+
+function drawFlashes() {
+    for (const f of flashEffects) {
+        const t = 1 - f.age / f.maxAge;
+        ctx.save();
+        ctx.globalAlpha = t * 0.85;
+        ctx.shadowColor = f.color;
+        ctx.shadowBlur  = 20;
+        ctx.beginPath();
+        ctx.arc(f.x, f.y, f.r * t, 0, Math.PI*2);
+        ctx.fillStyle = f.color;
+        ctx.fill();
+        ctx.restore();
+    }
+}
+
+function drawHUD() {
+    const barW = 175, barH = 17;
+    // player bar
+    {
+        const bx = 28, by = H - 36;
+        ctx.fillStyle = '#0a0a1a';
+        ctx.fillRect(bx, by, barW, barH);
+        const pct = Math.max(0, player.hp / player.maxHp);
+        ctx.fillStyle = pct > 0.4 ? '#4488ff' : pct > 0.2 ? '#ffaa00' : '#ff4444';
+        ctx.fillRect(bx, by, barW * pct, barH);
+        ctx.strokeStyle = '#4488ff88';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(bx, by, barW, barH);
+        ctx.fillStyle = '#fff';
+        ctx.font = 'bold 11px Courier New';
+        ctx.textAlign = 'left';
+        ctx.fillText(`YOU  ${Math.max(0,player.hp)} HP`, bx+5, by+12);
+    }
+    // bot bar
+    {
+        const bx = W - 28 - barW, by = H - 36;
+        ctx.fillStyle = '#0a0a1a';
+        ctx.fillRect(bx, by, barW, barH);
+        const pct = Math.max(0, bot.hp / bot.maxHp);
+        ctx.fillStyle = pct > 0.4 ? '#ff4444' : pct > 0.2 ? '#ffaa00' : '#44ff44';
+        ctx.fillRect(bx, by, barW * pct, barH);
+        ctx.strokeStyle = '#ff444488';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(bx, by, barW, barH);
+        ctx.fillStyle = '#fff';
+        ctx.font = 'bold 11px Courier New';
+        ctx.textAlign = 'left';
+        ctx.fillText(`BOT  ${Math.max(0,bot.hp)} HP`, bx+5, by+12);
+    }
+    // difficulty badge
+    const cfg = DIFF[difficulty];
+    ctx.font = 'bold 12px Courier New';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = cfg.color;
+    ctx.shadowColor = cfg.color;
+    ctx.shadowBlur  = 8;
+    ctx.fillText(`[ ${cfg.label} ]`, W/2, H - 22);
+    ctx.shadowBlur = 0;
+}
+
+function drawGameOver() {
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillRect(0, 0, W, H);
+    const win = winner === 'YOU WIN!';
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.shadowColor = win ? '#00ff88' : '#ff4444';
+    ctx.shadowBlur  = 30;
+    ctx.fillStyle   = win ? '#00ff88' : '#ff4444';
+    ctx.font        = 'bold 62px Courier New';
+    ctx.fillText(winner, W/2, H/2 - 15);
+    ctx.shadowBlur  = 0;
+    ctx.fillStyle   = '#888';
+    ctx.font        = '18px Courier New';
+    ctx.fillText('Select difficulty and click Start Game to play again', W/2, H/2 + 38);
+    ctx.restore();
+}
+
+function drawMenu() {
+    ctx.fillStyle = '#0d0d1a';
+    ctx.fillRect(0, 0, W, H);
+    drawArena();
+    ctx.fillStyle = 'rgba(5,5,20,0.65)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.shadowColor = '#00ff88';
+    ctx.shadowBlur  = 25;
+    ctx.fillStyle   = '#00ff88';
+    ctx.font        = 'bold 46px Courier New';
+    ctx.fillText('1v1 BOT SHOOTER', W/2, H/2 - 38);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle  = '#777';
+    ctx.font       = '17px Courier New';
+    ctx.fillText('Select difficulty and click Start Game', W/2, H/2 + 12);
+    ctx.fillText('WASD to move  |  Mouse to aim  |  Click to shoot', W/2, H/2 + 46);
+    ctx.restore();
+}
+
+// ── loop ────────────────────────────────────────────────────
+function loop(now) {
+    const dt = Math.min((now - lastTime) / 1000, 0.05);
+    lastTime = now;
+    ctx.fillStyle = '#0d0d1a';
+    ctx.fillRect(0, 0, W, H);
+
+    if (gameState === 'playing') {
+        update(dt);
+    }
+
+    if (gameState === 'playing' || gameState === 'gameover') {
+        drawArena();
+        drawBullets();
+        drawFlashes();
+        drawCharacter(player, P_R);
+        drawCharacter(bot, B_R);
+        drawHUD();
+        if (gameState === 'gameover') drawGameOver();
+    } else {
+        drawMenu();
+    }
+
+    requestAnimationFrame(loop);
+}
+
+// kick off with menu render
+drawMenu();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
